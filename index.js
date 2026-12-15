@@ -156,7 +156,7 @@ function extractTokensFromObject(tokenData) {
     if (typeof tokenData.janitor_auth === 'string') {
         try {
             authObj = JSON.parse(tokenData.janitor_auth);
-        } catch {}
+        } catch { }
     } else if (typeof tokenData.janitor_auth === 'object' && tokenData.janitor_auth) {
         authObj = tokenData.janitor_auth;
     }
@@ -297,7 +297,7 @@ export async function refreshJanitorToken({
         const bodyText = await res.text();
         try {
             data = JSON.parse(bodyText);
-        } catch {}
+        } catch { }
 
         if (!res.ok || !data?.access_token) {
             const detail = data?.error_description || data?.msg || data?.error || `HTTP ${res.status}`;
@@ -408,7 +408,7 @@ export async function runWithUuidQueue(queueKey, taskFn) {
     const key = String(queueKey || '').trim();
     if (!key) return await taskFn();
     const prev = uuidDownloadQueues.get(key) || Promise.resolve();
-    const next = prev.catch(() => {}).then(() => taskFn());
+    const next = prev.catch(() => { }).then(() => taskFn());
     uuidDownloadQueues.set(key, next);
     try {
         return await next;
@@ -1241,7 +1241,7 @@ export function commitPendingWorldSaves(
             for (const writtenPath of writtenPaths) {
                 try {
                     unlinkFn(writtenPath);
-                } catch {}
+                } catch { }
             }
             throw new JanitorHttpError(500, `Failed to write lorebook file ${item.filePath}: ${writeErr.message}`, {
                 statusText: 'Failed to save linked lorebook file to disk',
@@ -1261,13 +1261,13 @@ function resolveDefaultAvatarPath() {
 
 /**
  * Strips JanitorAI's appended trailing attribution footer
- * (e.g. "\ncreated by <creator> 2026© on janitorai.com") from definition fields.
+ * (e.g. "\ncreated by <creator> 2026© on janitorai.com" or "on jani.com") from definition fields.
  * @param {string} rawText
  * @returns {string}
  */
 export function stripJanitorFooter(rawText) {
     if (typeof rawText !== 'string' || !rawText) return '';
-    const footerRe = /(?:^|(?:\r?\n)+)[ \t]*created by [^\r\n]+?\s+\d{4}[ \t]*(?:©\uFE0F?|\(c\))[ \t]+on janitorai\.com[ \t]*$/i;
+    const footerRe = /(?:^|(?:\r?\n)+)[ \t]*created by [^\r\n]+?(?:\s+\d{4}[ \t]*(?:©\uFE0F?|\(c\))|\s+(?:©\uFE0F?|\(c\))[ \t]*\d{4})[ \t]*on (?:janitorai|jani)\.com[ \t]*$/i;
     let cleaned = rawText.trimEnd();
     while (footerRe.test(cleaned)) {
         cleaned = cleaned.replace(footerRe, '').trimEnd();
@@ -1282,6 +1282,29 @@ function cleanJanitorTag(raw) {
         .replace(/[\uFE00-\uFE0F\u200D]|\p{Extended_Pictographic}|\p{Emoji_Modifier}|[\u{1F1E6}-\u{1F1FF}]/gu, '')
         .replace(/\s+/g, ' ')
         .trim();
+}
+
+/**
+ * Splits a Janitor character name at pipe delimiters ("|" / "||") into card name and version override.
+ * Example: "아틀라스 | 보이프렌드" -> { name: "아틀라스", versionOverride: "보이프렌드" }
+ * @param {string} rawName
+ * @returns {{ name: string, versionOverride: string }}
+ */
+export function splitCharacterNameAndVersion(rawName) {
+    const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!trimmed) {
+        return { name: '', versionOverride: '' };
+    }
+    const match = trimmed.match(/^(.+?)\s*\|+\s*(.+)$/);
+    if (!match) {
+        return { name: trimmed, versionOverride: '' };
+    }
+    const left = match[1].trim();
+    const right = match[2].trim();
+    if (!left || !right) {
+        return { name: trimmed, versionOverride: '' };
+    }
+    return { name: left, versionOverride: right };
 }
 
 /**
@@ -1487,21 +1510,32 @@ export async function downloadJannyCharacter(uuidInput, request = null, deps = {
 
     // 5. Build Character Card V2 payload (optional metadata fields: creator, character_version, creator_notes, tags degrade gracefully)
     // Preserve HTML creator bio only in creator_notes; keep description empty on private bots if personality is hidden.
+    // Uniformly validate & strip any appended JanitorAI trailing footer across all character definition accordion fields.
     const rawDesc = typeof char.description === 'string' ? char.description.trim() : '';
-    const firstMes = (previewChar?.first_message || (typeof char.first_message === 'string' ? char.first_message : '') || '').trim();
+    const rawFirstMes = previewChar?.first_message || (typeof char.first_message === 'string' ? char.first_message : '') || '';
     const rawAltGreetings = (Array.isArray(previewChar?.first_messages) && previewChar.first_messages.length > 0)
         ? previewChar.first_messages.map(m => (typeof m === 'string' ? m : (m?.message || '')))
         : (Array.isArray(char.first_messages) ? char.first_messages.map(m => (typeof m === 'string' ? m : (m?.message || ''))) : []);
 
+    const firstMes = stripJanitorFooter(rawFirstMes);
     const seenGreetings = new Set(firstMes ? [firstMes] : []);
     const altGreetings = [];
     for (const rawGreeting of rawAltGreetings) {
-        const msg = typeof rawGreeting === 'string' ? rawGreeting.trim() : '';
+        const msg = stripJanitorFooter(rawGreeting);
         if (msg && !seenGreetings.has(msg)) {
             seenGreetings.add(msg);
             altGreetings.push(msg);
         }
     }
+
+    const cleanAccordionField = (val) => stripJanitorFooter(val);
+    const cleanedDefinition = {
+        description: cleanAccordionField(char.personality),
+        personality: cleanAccordionField(char.tavern_personality),
+        scenario: cleanAccordionField(char.scenario),
+        first_mes: firstMes,
+        mes_example: cleanAccordionField(char.example_dialogs),
+    };
 
     const reqUrl = typeof request?.body?.url === 'string' ? request.body.url.trim() : '';
     const characterPageUrl = /^https?:\/\//i.test(reqUrl)
@@ -1514,21 +1548,21 @@ export async function downloadJannyCharacter(uuidInput, request = null, deps = {
         : '';
     const creatorField = formatCardMetadataField(creatorName, creatorProfileUrl, 'JanitorAI');
 
+    const { name: parsedCardName, versionOverride } = splitCharacterNameAndVersion(char.name);
+    const finalCardName = parsedCardName || 'Janitor Character';
+
     const rawVersion = typeof char.character_version === 'string'
         ? char.character_version.trim()
         : (typeof char.version === 'string' ? char.version.trim() : '');
-    const characterVersionField = formatCardMetadataField(rawVersion || '1.0', characterPageUrl);
+    const effectiveVersion = versionOverride || rawVersion || '1.0';
+    const characterVersionField = formatCardMetadataField(effectiveVersion, characterPageUrl);
 
     const tavernCard = {
         spec: 'chara_card_v2',
         spec_version: '2.0',
         data: {
-            name: String(char.name || 'Janitor Character').trim() || 'Janitor Character',
-            description: stripJanitorFooter(char.personality),
-            personality: typeof char.tavern_personality === 'string' ? char.tavern_personality.trim() : '',
-            scenario: stripJanitorFooter(char.scenario),
-            first_mes: firstMes,
-            mes_example: typeof char.example_dialogs === 'string' ? char.example_dialogs.trim() : '',
+            name: finalCardName,
+            ...cleanedDefinition,
             creator_notes: rawDesc,
             system_prompt: '',
             post_history_instructions: '',
@@ -1551,12 +1585,12 @@ export async function downloadJannyCharacter(uuidInput, request = null, deps = {
         for (const writtenPath of committedNewWorldPaths) {
             try {
                 unlinkFn(writtenPath);
-            } catch {}
+            } catch { }
         }
         throw cardWriteErr;
     }
 
-    const safeCharName = sanitize(String(char.name || '').trim()).trim();
+    const safeCharName = sanitize(finalCardName).trim();
     const fileName = `${safeCharName || `Janitor_${cleanUuid.slice(0, 8)}`}.png`;
     diagnosticsState.lastError = null;
     return { buffer, fileName, fileType: 'image/png', primaryWorldName };
